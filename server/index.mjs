@@ -7,6 +7,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
+import { BACKUP_RE, DEFAULT_KEEP, buildImport, isGreeting, keepers, keysFor, parse, previewOf, stamp, summarize } from '../core.mjs';
 
 export const info = {
     id: 'chat-cache-manager',
@@ -14,14 +15,12 @@ export const info = {
     description: '查看、锁定、导入 SillyTavern 自动备份的聊天',
 };
 
-const VERSION = '1.3.1';
+const VERSION = '1.4.0';
 // 只有解析规则变了、旧索引不能再用时才加 1，否则更新插件后会白白重读全部备份
 const INDEX_VERSION = 2;
 const PARALLEL = 3;
-const DEFAULT_KEEP = 10;
 const MAX_KEEP = 50;
 const CHECK_INTERVAL = 60 * 1000;
-const BACKUP_RE = /^(?:group_)?chat_(.*)_(\d{8}-\d{6})\.jsonl$/;
 
 /** @type {Map<string, any>} 每个用户一份扫描状态 */
 const states = new Map();
@@ -55,104 +54,7 @@ async function writeAtomic(file, data) {
     }
 }
 
-function parse(line) {
-    try {
-        const value = JSON.parse(line);
-        return value && typeof value === 'object' ? value : null;
-    } catch {
-        return null;
-    }
-}
-
-function cleanFileName(name) {
-    return String(name).replace(/[/?<>\\:*|"\x00-\x1f\x80-\x9f]/g, '').replace(/[. ]+$/, '').trim();
-}
-
-function stamp(date = new Date()) {
-    const p = (n) => String(n).padStart(2, '0');
-    return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())} ${p(date.getHours())}h${p(date.getMinutes())}m${p(date.getSeconds())}s`;
-}
-
-/** 去掉隐藏思考、脚本和 HTML 标签，只留能看的文字 */
-export function cleanText(raw) {
-    const source = String(raw ?? '');
-    const text = source
-        .replace(/<(think|thinking|script|style|UpdateVariable)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
-        .replace(/<!--[\s\S]*?-->/g, ' ')
-        .replace(/<\/?[a-z][^<>]*>/gi, ' ')
-        .replace(/[ \t]+/g, ' ')
-        .replace(/\s*\n\s*/g, '\n')
-        .trim();
-    return text || source.trim();
-}
-
-function tail(text, length) {
-    const chars = Array.from(text);
-    return chars.length > length ? '…' + chars.slice(-length).join('') : text;
-}
-
-/** 备份文件名里的角色标识：旧版全变下划线，新版对中文名追加哈希 */
-export function keysFor(name) {
-    const legacy = cleanFileName(name).replace(/[^a-z0-9]/gi, '_').toLowerCase();
-    if (!/[^\x20-\x7E]/.test(name)) {
-        return [{ key: legacy, exact: true }];
-    }
-    const hash = crypto.createHash('sha256').update(name).digest('hex').slice(0, 8);
-    return [{ key: legacy, exact: false }, { key: `${legacy}_${hash}`, exact: true }];
-}
-
-/** 从文件内容提取列表要用的信息 */
-export function summarize(content) {
-    const lines = content.split('\n').filter(line => line.trim());
-    if (!lines.length) return { broken: true };
-
-    const header = parse(lines[0]);
-    if (!header) return { broken: true };
-    const hasHeader = !('mes' in header);
-    const messages = hasHeader ? lines.slice(1) : lines;
-
-    // 你说一句、角色回一句算一个回合。连续发几句再回复，也只算一个回合。
-    let rounds = 0;
-    let waiting = false;
-    for (const line of messages) {
-        // 消息正文里的引号会被转义，所以这样匹配不会误判
-        if (line.includes('"is_system":true')) continue;
-        if (line.includes('"is_user":true')) {
-            waiting = true;
-        } else if (waiting) {
-            rounds++;
-            waiting = false;
-        }
-    }
-
-    let name = '';
-    for (const line of messages) {
-        if (line.includes('"is_user":true') || line.includes('"is_system":true')) continue;
-        name = String(parse(line)?.name ?? '');
-        if (name) break;
-    }
-    if (!name && header.character_name && header.character_name !== 'unused') {
-        name = String(header.character_name);
-    }
-
-    const last = messages.length ? parse(messages[messages.length - 1]) : null;
-    const chatId = header.chat_metadata?.integrity
-        || crypto.createHash('sha1').update(`${header.create_date ?? ''}|${name}|${messages[0] ?? ''}`).digest('hex');
-
-    return {
-        name,
-        chatId: String(chatId),
-        // 前端扩展写进聊天信息里的聊天名，旧备份没有
-        chatName: String(header.chat_metadata?.ccm_chat ?? ''),
-        messages: messages.length,
-        rounds,
-        // 旧版酒馆的群聊文件没有文件头，第一条消息带群聊标记
-        groupChat: !hasHeader || !!messages[0]?.includes('"is_group":true'),
-        broken: messages.length > 0 && !last,
-        lastName: last ? String(last.name ?? '') : '',
-        lastText: last ? tail(cleanText(last.mes), 160) : '',
-    };
-}
+const sha1 = text => crypto.createHash('sha1').update(text).digest('hex');
 
 // ---------- 用户目录 ----------
 
@@ -258,7 +160,7 @@ async function scan(paths, state) {
         for (let job = queue.shift(); job; job = queue.shift()) {
             let summary;
             try {
-                summary = summarize(await fsp.readFile(job.file, 'utf8'));
+                summary = summarize(await fsp.readFile(job.file, 'utf8'), sha1);
             } catch (error) {
                 if (error.code === 'ENOENT') { state.done++; continue; }
                 summary = { broken: true };
@@ -371,7 +273,7 @@ async function chatIdOf(state, file) {
     const known = state.cache[file.name];
     let id = known?.size === file.size ? known.chatId : undefined;
     if (!id) id = parse(await firstLine(file.path))?.chat_metadata?.integrity;
-    if (!id) id = summarize(await fsp.readFile(file.path, 'utf8')).chatId;
+    if (!id) id = summarize(await fsp.readFile(file.path, 'utf8'), sha1).chatId;
     state.ids.set(tag, id ?? null);
     return id ?? null;
 }
@@ -422,7 +324,7 @@ async function protect(paths, state) {
 
     for (const file of normal) {
         if (!danger.has(file.name) || !worth.has(file.name)) continue;
-        const summary = summarize(await fsp.readFile(file.path, 'utf8').catch(() => ''));
+        const summary = summarize(await fsp.readFile(file.path, 'utf8').catch(() => ''), sha1);
         if (summary.broken || isGreeting(summary)) continue;
         const target = path.join(paths.kept, file.name);
         if (fs.existsSync(target)) continue;
@@ -479,30 +381,6 @@ function route(handler) {
             response.status(error.status ?? 500).json({ error: error.message || '未知错误' });
         }
     };
-}
-
-/** 只有开场白，用户一句话都没说过 */
-export function isGreeting(item) {
-    return !item.broken && (item.messages === 0 || (item.messages === 1 && item.lastName === item.name));
-}
-
-/** 每个聊天最新的 count 份；如果以前有更长的，那份也算。只有开场白的不算聊天 */
-export function keepers(files, count = 1) {
-    const chats = new Map();
-    for (const [file, item] of Object.entries(files)) {
-        if (item.broken || isGreeting(item)) continue;
-        const id = `${item.key}|${item.chatId}`;
-        if (!chats.has(id)) chats.set(id, []);
-        chats.get(id).push({ file, ...item });
-    }
-    const keep = new Set();
-    for (const group of chats.values()) {
-        group.sort((a, b) => b.mtime - a.mtime || (a.file < b.file ? 1 : -1));
-        const longest = group.reduce((a, b) => (b.messages > a.messages ? b : a));
-        group.slice(0, count).forEach(item => keep.add(item.file));
-        keep.add(longest.file);
-    }
-    return keep;
 }
 
 async function remove(paths, body) {
@@ -577,27 +455,8 @@ async function list(paths, body) {
 
 async function preview(paths, body) {
     const { file } = await findBackup(paths, body.file);
-    const lines = (await fsp.readFile(file, 'utf8')).split('\n').filter(line => line.trim());
-    const first = parse(lines[0] ?? '');
-    const messages = first && !('mes' in first) ? lines.slice(1) : lines;
-    const count = Math.min(Math.max(Number(body.count) || 10, 1), 50);
-    const end = Number.isInteger(body.before) ? Math.min(Math.max(body.before, 0), messages.length) : messages.length;
-    const start = Math.max(0, end - count);
-    return {
-        start,
-        total: messages.length,
-        messages: messages.slice(start, end).map((line, i) => {
-            const message = parse(line);
-            return {
-                index: start + i,
-                name: String(message?.name ?? ''),
-                user: !!message?.is_user,
-                text: message ? cleanText(message.mes) : '[这一条已损坏]',
-            };
-        }),
-    };
+    return previewOf(await fsp.readFile(file, 'utf8'), body.before, body.count);
 }
-
 async function lock(paths, body) {
     const { name, file, stat } = await findBackup(paths, body.file);
     const target = path.join(paths.locked, name);
@@ -665,26 +524,13 @@ async function importChat(paths, body) {
         throw new UserError('找不到要导入的角色卡');
     }
 
-    const content = await fsp.readFile(file, 'utf8');
-    const lines = content.split('\n').filter(line => line.trim());
-    if (!lines.length || lines.some(line => !parse(line))) {
-        throw new UserError('这份备份里有损坏的内容，没有导入');
-    }
-    const first = parse(lines[0]);
-    const header = 'mes' in first ? { user_name: 'unused', character_name: 'unused' } : first;
-    const messages = 'mes' in first ? lines : lines.slice(1);
-    // 换新的校验码，让它成为独立的聊天
-    header.chat_metadata = { ...(header.chat_metadata ?? {}), integrity: crypto.randomUUID() };
-
-    const role = Array.from(cleanFileName(body.name) || '聊天').slice(0, 40).join('');
-    const base = `${role} - 恢复${summarize(content).rounds}回合 ${stamp()}`;
+    const { data, title } = buildImport(await fsp.readFile(file, 'utf8'), { toGroup, name: body.name, integrity: crypto.randomUUID() });
+    const base = `${title} ${stamp()}`;
 
     if (toGroup) {
         const group = readJson(groupFile, null);
         if (!group) throw new UserError('群聊文件读取失败，没有导入', 500);
-        // 旧版酒馆的群聊不能有文件头，否则会多出一条空消息；原来有才保留
-        const groupData = ('mes' in first ? messages : [JSON.stringify(header), ...messages]).join('\n');
-        const chat = await writeNewChat(paths.dirs.groupChats, base, groupData);
+        const chat = await writeNewChat(paths.dirs.groupChats, base, data);
         try {
             group.chats = [...(Array.isArray(group.chats) ? group.chats : []), chat];
             await writeAtomic(groupFile, JSON.stringify(group, null, 4));
@@ -695,15 +541,8 @@ async function importChat(paths, body) {
         return { ok: true, chat };
     }
 
-    // 单人聊天里带群聊标记的话，酒馆会拒绝保存，所以要去掉
-    const single = messages.map(line => {
-        if (!line.includes('"is_group"')) return line;
-        const message = parse(line);
-        delete message.is_group;
-        return JSON.stringify(message);
-    });
     const folder = path.join(paths.dirs.chats, avatar.replace('.png', ''));
-    return { ok: true, chat: await writeNewChat(folder, base, [JSON.stringify(header), ...single].join('\n')) };
+    return { ok: true, chat: await writeNewChat(folder, base, data) };
 }
 
 async function setDir(paths, body) {

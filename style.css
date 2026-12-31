@@ -311,3 +311,81 @@ div.ccm-avatar {
         flex: 1;
     }
 }
+
+.ccm-link {
+    margin-left: 6px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--SmartThemeQuoteColor);
+    font: inherit;
+    text-decoration: underline;
+    cursor: pointer;
+}
+
+.ccm-keep input.ccm-off {
+    opacity: .55;
+    cursor: help;
+}
+
+#ccm_root .ccm-center {
+    display: inline-block;
+    width: max-content;
+    white-space: nowrap;
+    margin-top: 10px;
+}
+
+.ccm-guide {
+    text-align: left;
+}
+
+.ccm-guide h3 {
+    margin: 0 0 8px;
+}
+
+.ccm-guide .ccm-scope {
+    width: fit-content;
+}
+
+.ccm-guide [hidden] {
+    display: none;
+}
+
+.ccm-guide ol {
+    padding-left: 1.4em;
+}
+
+.ccm-guide li {
+    margin: 10px 0;
+}
+
+.ccm-guide p {
+    margin: 6px 0;
+    line-height: 1.6;
+}
+
+.ccm-code {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 6px;
+}
+
+.ccm-code code {
+    flex: 1;
+    min-width: 0;
+    padding: 8px 10px;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+    user-select: all;
+}
+
+.ccm-code .ccm-icon {
+    width: 40px;
+    height: 40px;
+    flex: none;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+}

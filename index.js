@@ -1,10 +1,12 @@
 // 聊天缓存管理 - SillyTavern 前端扩展
 import { displayPastChats, isChatSaving, is_send_press, renameGroupOrCharacterChat } from '/script.js';
 import { is_group_generating } from '/scripts/group-chats.js';
-import { timestampToMoment } from '/scripts/utils.js';
+import { copyText, timestampToMoment } from '/scripts/utils.js';
+import * as basic from './basic.js';
 
 const API = '/api/plugins/chat-cache-manager';
-const VERSION = '1.3.1';
+const REPO = 'https://github.com/lynn33-2728/SillyTavern-Chat-Cache-Manager';
+const VERSION = '1.4.0';
 const PAGE = 60;
 const ctx = () => SillyTavern.getContext();
 
@@ -12,6 +14,8 @@ const state = {
     items: [], owners: {}, dir: '', dirFound: true,
     scope: 'current', hideShort: true, search: '', limit: PAGE,
     selected: new Set(), expanded: new Set(), loading: 0, open: false,
+    // 服务端插件版本；null 表示没装，走基本模式；undefined 表示还没问过
+    server: undefined,
 };
 let root;
 
@@ -35,6 +39,21 @@ function iconButton(icon, title, onclick) {
 }
 
 async function api(action, body = {}) {
+    if (state.server === undefined) await connect();
+    return state.server === null ? basic.actions[action](body) : call(action, body);
+}
+
+/** 看看服务端插件在不在 */
+async function connect() {
+    try {
+        state.server = (await call('ping')).version;
+    } catch (error) {
+        if (error.message !== 'NO_PLUGIN') throw error;
+        state.server = null;
+    }
+}
+
+async function call(action, body = {}) {
     const response = await fetch(`${API}/${action}`, {
         method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify(body),
     });
@@ -47,7 +66,7 @@ async function api(action, body = {}) {
 
 function fail(error) {
     console.error('[聊天缓存管理]', error);
-    toastr.error(error.message === 'NO_PLUGIN' ? '服务端还是旧版或没有运行，请更新服务端并重启酒馆' : error.message, '聊天缓存管理');
+    toastr.error(error.message === 'NO_PLUGIN' ? '服务端还是旧版或没有运行，请重启酒馆后再试' : error.message, '聊天缓存管理');
 }
 
 function formatSize(bytes) {
@@ -126,47 +145,56 @@ function belongsToCurrent(item, target) {
 
 // ---------- 读取 ----------
 
-/** 标题旁显示版本；前端和服务端要分别更新，不一致时说清楚是哪边旧 */
-async function showVersion() {
+const olderThan = (a, b) => a.localeCompare(b, undefined, { numeric: true }) < 0;
+/** 保留份数要 1.3.0 以上的服务端 */
+const canKeep = () => !!state.server && !olderThan(state.server, '1.3.0');
+
+/** 标题旁显示版本；前端和服务端不一致时说清楚是哪边旧 */
+function showVersion() {
     const label = root.querySelector('.ccm-version');
     const notice = root.querySelector('.ccm-notice');
     const keep = root.querySelector('.ccm-keep input');
-    label.textContent = `v${VERSION}`;
-    let server;
-    try {
-        server = (await api('ping')).version;
-    } catch {
-        // 没装或连不上时，列表区域会显示具体原因
-        notice.hidden = true;
-        keep.disabled = true;
-        return;
-    }
-    const same = server === VERSION;
-    const serverOld = server.localeCompare(VERSION, undefined, { numeric: true }) < 0;
-    keep.disabled = serverOld;
-    notice.hidden = same;
-    if (!same) {
-        label.textContent = `前端 v${VERSION} · 服务端 v${server}`;
-        notice.textContent = serverOld
-            ? `服务端还是旧版 v${server}，部分功能用不了。请在 Termux 或命令行更新服务端，再重启酒馆。`
-            : `前端还是旧版 v${VERSION}。请在【管理扩展】里更新，再刷新网页。`;
+    keep.readOnly = !canKeep();
+    keep.classList.toggle('ccm-off', keep.readOnly);
+    notice.hidden = state.server === VERSION;
+    label.textContent = state.server === null ? `v${VERSION} · 基本版`
+        : state.server === VERSION ? `v${VERSION}` : `前端 v${VERSION} · 服务端 v${state.server}`;
+    if (notice.hidden) return;
+    const guide = text => el('button', { type: 'button', class: 'ccm-link', onclick: showGuide }, text);
+    if (state.server === null) {
+        notice.replaceChildren('现在能查看、导入和删除。想锁定备份、给每个聊天留住 10 份，要再装服务端。', guide('看安装教程'));
+    } else if (olderThan(state.server, VERSION)) {
+        notice.replaceChildren('服务端还是旧版。完全关掉酒馆再启动，通常会自动更新。', guide('没更新到？'));
+    } else {
+        notice.replaceChildren('前端还是旧版。请在【管理扩展】里更新，再刷新网页。');
     }
 }
 
-async function load() {
+/** fresh 为 false 时沿用刚读过的备份清单，只补读还缺的 */
+async function load(fresh = true) {
     const ticket = ++state.loading;
     const stale = () => ticket !== state.loading || !state.open;
     const list = root.querySelector('.ccm-list');
     try {
-        let data = await api('list');
-        while (data.scanning) {
-            if (stale()) return;
-            list.replaceChildren(el('div', { class: 'ccm-empty' },
-                `正在读取备份 ${data.done} / ${data.total}`, el('br'), '第一次会慢一些，以后只读新增的'));
-            await new Promise(resolve => setTimeout(resolve, 600));
-            data = await api('list', { poll: true });
-        }
+        if (fresh || state.server === undefined) await connect();
         if (stale()) return;
+        showVersion();
+        const progress = (done, total) => list.replaceChildren(el('div', { class: 'ccm-empty' },
+            `正在读取备份 ${done} / ${total}`, el('br'), '第一次会慢一些，以后只读新增的'));
+        let data;
+        if (state.server === null) {
+            const target = state.scope === 'current' ? currentTarget() : null;
+            data = await basic.list({ target, fresh, cancelled: stale, onProgress: (done, total) => { if (!stale()) progress(done, total); } });
+        } else {
+            data = await call('list');
+            while (data.scanning) {
+                if (stale()) return;
+                progress(data.done, data.total);
+                await new Promise(resolve => setTimeout(resolve, 600));
+                data = await call('list', { poll: true });
+            }
+        }
+        if (stale() || !data) return;
         state.owners = data.owners;
         state.dir = data.dir;
         root.querySelector('.ccm-keep input').value = data.keepCount ?? 10;
@@ -180,16 +208,12 @@ async function load() {
         render();
     } catch (error) {
         if (stale()) return;
-        list.replaceChildren(error.message === 'NO_PLUGIN' ? noPluginHelp() : el('div', { class: 'ccm-empty' }, error.message));
+        list.replaceChildren(error.message === 'OLD_TAVERN'
+            ? el('div', { class: 'ccm-empty' }, '你的酒馆版本比较旧，只装前端读不到备份。', el('br'),
+                '可以把酒馆更新到 1.15 以上，或者装上服务端。', el('br'),
+                el('button', { type: 'button', class: 'menu_button ccm-center', onclick: showGuide }, '看安装教程'))
+            : el('div', { class: 'ccm-empty' }, error.message));
     }
-}
-
-function noPluginHelp() {
-    return el('div', { class: 'ccm-empty' },
-        el('b', {}, '服务端插件没有运行'),
-        el('p', {}, '1. 按 README 的“第二步”把插件也装进酒馆的 plugins 文件夹'),
-        el('p', {}, '2. 在 config.yaml 里设置 enableServerPlugins: true'),
-        el('p', {}, '3. 重启酒馆，再刷新页面'));
 }
 
 // ---------- 列表 ----------
@@ -325,6 +349,7 @@ function renderFooter() {
 // ---------- 操作 ----------
 
 async function toggleLock(items, lock) {
+    if (state.server === null) return showGuide();
     if (!lock) {
         const lost = items.some(item => !item.original);
         const lines = ['解除锁定？'];
@@ -486,6 +511,50 @@ async function showPreview(item) {
     await popup;
 }
 
+/** 服务端安装教程；基本模式里点到锁定、保留份数等功能时弹出 */
+async function showGuide() {
+    const { callGenericPopup, POPUP_TYPE } = ctx();
+    const code = text => el('div', { class: 'ccm-code' }, el('code', {}, text),
+        iconButton('fa-copy', '复制', async () => { await copyText(text); toastr.success('已复制'); }));
+    const step = (title, ...body) => el('li', {}, el('b', {}, title), ...body);
+    const clone = `git clone ${REPO} plugins/chat-cache-manager`;
+    const last = step('重新启动酒馆，再刷新网页', el('p', {}, '标题旁的“基本版”没有了，就是装好了。'));
+    const pages = {
+        phone: el('ol', {},
+            step('关掉酒馆，回到 Termux 的命令行'),
+            step('复制这行，粘贴后按回车', code(`cd ~/SillyTavern && ${clone}`)),
+            step('再复制这行，打开服务端插件开关', code("sed -i 's/^enableServerPlugins:.*/enableServerPlugins: true/' config.yaml && grep '^enableServerPlugins:' config.yaml"),
+                el('p', {}, '显示 enableServerPlugins: true 就对了。')),
+            last),
+        pc: el('ol', {},
+            step('关掉酒馆的黑色窗口'),
+            step('打开酒馆文件夹（里面有 Start.bat），在地址栏输入 cmd 按回车'),
+            step('复制这行，粘贴后按回车', code(clone)),
+            step('用记事本打开同一文件夹里的 config.yaml', el('p', {}, '把 enableServerPlugins: false 改成 true，保存。')),
+            last.cloneNode(true)),
+    };
+    const tabs = el('div', { class: 'ccm-scope' });
+    const show = name => {
+        for (const button of tabs.children) {
+            button.classList.toggle('ccm-on', button.dataset.page === name);
+            button.setAttribute('aria-pressed', String(button.dataset.page === name));
+        }
+        for (const [key, page] of Object.entries(pages)) page.hidden = key !== name;
+    };
+    tabs.append(...[['phone', '手机 Termux'], ['pc', '电脑 Windows']].map(([name, label]) =>
+        el('button', { type: 'button', 'data-page': name, onclick: () => show(name) }, label)));
+    show(/Windows/.test(navigator.userAgent) ? 'pc' : 'phone');
+    await callGenericPopup(el('div', { class: 'ccm-guide' },
+        el('h3', {}, state.server === null ? '安装服务端，开启防丢功能' : '更新服务端'),
+        state.server === null && el('p', {}, '装好后可以：锁定备份、给每个聊天留住最新 10 份（数字可以改）、换备份文件夹，读取也更快。不需要另外的服务器，它就装在你的酒馆里。'),
+        state.server === null && tabs,
+        state.server === null && pages.phone,
+        state.server === null && pages.pc,
+        el('p', {}, state.server === null ? '以前装过、提示文件夹已存在的话，改用这行更新：' : '重启后还是旧版的话，关掉酒馆，在酒馆文件夹里运行这行，再启动酒馆：'),
+        code('git -C plugins/chat-cache-manager pull')),
+    POPUP_TYPE.TEXT, '', { wide: true, allowVerticalScrolling: true, okButton: '关闭' });
+}
+
 async function saveKeep(event) {
     const input = event.target;
     try {
@@ -498,6 +567,7 @@ async function saveKeep(event) {
 }
 
 async function editDir() {
+    if (state.server === null) return showGuide();
     const { callGenericPopup, POPUP_TYPE } = ctx();
     const content = el('div', { class: 'ccm-dialog' },
         el('p', {}, '备份文件夹的完整路径'), el('p', {}, '留空就用酒馆默认的位置。'));
@@ -516,7 +586,13 @@ async function editDir() {
 
 function build() {
     const scope = (value, label) => el('button', {
-        type: 'button', 'data-scope': value, onclick: () => { state.scope = value; state.limit = PAGE; render(); },
+        type: 'button', 'data-scope': value, onclick: () => {
+            state.scope = value;
+            state.limit = PAGE;
+            render();
+            // 基本模式只读了当前角色的，切换时补读
+            if (state.server === null) load(false);
+        },
     }, label);
     let timer;
     root = el('div', { id: 'ccm_root', role: 'dialog', 'aria-label': '管理缓存聊天', hidden: true },
@@ -525,10 +601,10 @@ function build() {
                 el('div', { class: 'ccm-heading' }, el('b', {}, '管理缓存聊天'), el('small', { class: 'ccm-version' })),
                 el('label', { class: 'ccm-keep', title: '酒馆清理旧备份时，每个聊天至少留住最新的这么多份' },
                     '每个聊天留',
-                    el('input', { type: 'number', class: 'text_pole', min: '1', max: '50', step: '1', value: '10', inputMode: 'numeric', 'aria-label': '每个聊天留几份', onchange: saveKeep }),
+                    el('input', { type: 'number', class: 'text_pole', min: '1', max: '50', step: '1', value: '10', inputMode: 'numeric', 'aria-label': '每个聊天留几份', onchange: saveKeep, onclick: () => { if (!canKeep()) showGuide(); } }),
                     '份'),
                 iconButton('fa-folder-open', '备份文件夹位置', editDir),
-                iconButton('fa-rotate', '刷新', () => { showVersion(); load(); }),
+                iconButton('fa-rotate', '刷新', () => load()),
                 iconButton('fa-xmark', '关闭', close)),
             el('div', { class: 'ccm-notice', role: 'status', hidden: true }),
             el('div', { class: 'ccm-tools' },
@@ -574,7 +650,6 @@ function open() {
     root.hidden = false;
     render();
     root.querySelector('.ccm-list').replaceChildren(el('div', { class: 'ccm-empty' }, '正在读取备份'));
-    showVersion();
     load();
 }
 
@@ -696,5 +771,5 @@ function addButton() {
 
 addButton();
 watchChats();
-// 告诉服务端开始照看备份；没装服务端时不打扰，打开面板才提示
-api('ping').catch(() => { });
+// 告诉服务端开始照看备份；没装服务端时不打扰
+connect().catch(() => { });

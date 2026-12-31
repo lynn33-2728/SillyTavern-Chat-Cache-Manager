@@ -1,5 +1,7 @@
 // 聊天缓存管理 - SillyTavern 前端扩展
-import { displayPastChats } from '/script.js';
+import { displayPastChats, isChatSaving, is_send_press, renameGroupOrCharacterChat } from '/script.js';
+import { is_group_generating } from '/scripts/group-chats.js';
+import { timestampToMoment } from '/scripts/utils.js';
 
 const API = '/api/plugins/chat-cache-manager';
 const PAGE = 60;
@@ -139,6 +141,7 @@ async function load() {
         if (stale()) return;
         state.owners = data.owners;
         state.dir = data.dir;
+        root.querySelector('.ccm-keep input').value = data.keepCount;
         state.dirFound = data.dirFound;
         state.items = data.items
             .map(item => ({ ...item, groupChat: looksLikeGroup(item) }))
@@ -169,9 +172,9 @@ function visibleItems() {
     let hidden = 0;
     const items = state.items.filter(item => {
         if (state.scope === 'current' && !mayBelongToCurrent(item, target)) return false;
-        const text = `${item.owner.label} ${item.name} ${item.lastText} ${item.file} ${formatTime(item)}`.toLowerCase();
+        const text = `${item.owner.label} ${item.name} ${item.lastText} ${item.chatName ?? ''} ${item.file} ${formatTime(item)}`.toLowerCase();
         if (!words.every(word => text.includes(word))) return false;
-        if (state.hideShort && item.messages <= 1 && !item.locked && !item.broken) {
+        if (state.hideShort && item.greeting && !item.locked) {
             hidden++;
             return false;
         }
@@ -201,11 +204,27 @@ function row(item, extra = {}) {
                 item.locked && el('span', { class: 'ccm-tag' }, '已锁定'),
                 extra.longest && el('span', { class: 'ccm-tag' }, '消息最多'),
                 item.broken && el('span', { class: 'ccm-tag ccm-bad' }, item.size ? '文件损坏' : '空文件')),
+            item.chatName && el('div', { class: 'ccm-meta' }, `聊天：${item.chatName}`),
             el('div', { class: 'ccm-meta' }, `${formatTime(item)} · ${formatSize(item.size)}`),
             el('div', { class: 'ccm-last' }, item.lastText ? `${item.lastName}：${item.lastText}` : '没有可显示的消息')),
         el('div', { class: 'ccm-actions' },
             iconButton(item.locked ? 'fa-lock' : 'fa-lock-open', item.locked ? '解除锁定' : '锁定：另存一份，酒馆清理旧备份时不会删掉', () => toggleLock([item], !item.locked)),
             iconButton('fa-file-import', '导入，恢复成一份新聊天', () => importItems([item]))));
+}
+
+/** 锁定的、每个聊天最新的和最长的都不能删；只有开场白的可以删。服务端还会再核对一遍 */
+function canDelete(item) {
+    return !item.locked && item.original && !item.keep;
+}
+
+function selectOld() {
+    const old = visibleItems().items.filter(item => canDelete(item) && !item.recent);
+    if (!old.length) {
+        toastr.info(`这里没有超出保留份数的旧备份${state.hideShort ? '。想清理只有开场白的，先取消“隐藏”' : ''}`);
+        return;
+    }
+    state.selected = new Set(old.map(item => item.file));
+    render();
 }
 
 function render() {
@@ -268,10 +287,11 @@ function renderFooter() {
     footer.hidden = !chosen.length;
     if (!chosen.length) return;
     footer.replaceChildren(
-        el('span', {}, `已选 ${chosen.length} 份`),
+        el('span', {}, `已选 ${chosen.length} 份，${formatSize(chosen.reduce((sum, item) => sum + item.size, 0))}`),
         el('button', { type: 'button', class: 'menu_button', onclick: () => { state.selected.clear(); render(); } }, '取消选择'),
         el('button', { type: 'button', class: 'menu_button', onclick: () => toggleLock(chosen.filter(i => !i.locked), true) }, '锁定'),
-        el('button', { type: 'button', class: 'menu_button', onclick: () => importItems(chosen) }, '导入'));
+        el('button', { type: 'button', class: 'menu_button', onclick: () => importItems(chosen) }, '导入'),
+        el('button', { type: 'button', class: 'menu_button', onclick: () => deleteItems(chosen) }, '删除'));
 }
 
 // ---------- 操作 ----------
@@ -294,6 +314,27 @@ async function toggleLock(items, lock) {
     }
     if (done) toastr.success(lock ? `已锁定 ${done} 份。酒馆清理旧备份时不会删掉它，跟能不能导入无关。` : `已解除锁定 ${done} 份`);
     state.selected.clear();
+    await load();
+}
+
+async function deleteItems(items) {
+    const targets = items.filter(canDelete);
+    const kept = items.length - targets.length;
+    if (!targets.length) {
+        toastr.warning('选中的都受保护，不能删：锁定的，以及每个聊天最新和最长的一份');
+        return;
+    }
+    const size = formatSize(targets.reduce((sum, item) => sum + item.size, 0));
+    const lines = [`永久删除 ${targets.length} 份备份（${size}）？`, '删除后不能恢复。正在用的聊天不受影响。'];
+    if (kept) lines.push(`另外 ${kept} 份受保护，会自动跳过。`);
+    if (!await choose(lines, [{ label: `删除 ${targets.length} 份`, value: true }])) return;
+    try {
+        const result = await api('delete', { files: targets.map(item => item.file) });
+        toastr.success(`已删除 ${result.deleted} 份，腾出 ${formatSize(result.bytes)}${result.skipped ? `，跳过 ${result.skipped} 份` : ''}`);
+        state.selected.clear();
+    } catch (error) {
+        fail(error);
+    }
     await load();
 }
 
@@ -417,6 +458,17 @@ async function showPreview(item) {
     await popup;
 }
 
+async function saveKeep(event) {
+    const input = event.target;
+    try {
+        const { keep } = await api('set-keep', { keep: Number(input.value) });
+        toastr.success(`每个聊天留最新 ${keep} 份`);
+    } catch (error) {
+        fail(error);
+    }
+    await load();
+}
+
 async function editDir() {
     const { callGenericPopup, POPUP_TYPE } = ctx();
     const content = el('div', { class: 'ccm-dialog' },
@@ -443,6 +495,10 @@ function build() {
         el('div', { class: 'ccm-panel' },
             el('div', { class: 'ccm-head' },
                 el('b', {}, '管理缓存聊天'),
+                el('label', { class: 'ccm-keep', title: '酒馆清理旧备份时，每个聊天至少留住最新的这么多份' },
+                    '每个聊天留',
+                    el('input', { type: 'number', class: 'text_pole', min: '1', max: '50', step: '1', value: '10', inputMode: 'numeric', 'aria-label': '每个聊天留几份', onchange: saveKeep }),
+                    '份'),
                 iconButton('fa-folder-open', '备份文件夹位置', editDir),
                 iconButton('fa-rotate', '刷新', load),
                 iconButton('fa-xmark', '关闭', close)),
@@ -457,7 +513,11 @@ function build() {
                 }),
                 el('label', { class: 'ccm-short' },
                     el('input', { type: 'checkbox', checked: true, onchange: event => { state.hideShort = event.target.checked; render(); } }),
-                    el('span', {}, '隐藏只有开场白的'))),
+                    el('span', {}, '隐藏只有开场白的')),
+                el('label', { class: 'ccm-short' },
+                    el('input', { type: 'checkbox', checked: settings().autoName, onchange: event => { settings().autoName = event.target.checked; ctx().saveSettingsDebounced(); } }),
+                    el('span', {}, '新聊天自动命名')),
+                el('button', { type: 'button', class: 'menu_button ccm-clean', onclick: selectOld }, '选中可清理的旧备份')),
             el('div', { class: 'ccm-list' }),
             el('div', { class: 'ccm-footer', hidden: true })));
     root.addEventListener('keydown', event => {
@@ -493,6 +553,110 @@ function close() {
     if (root) root.hidden = true;
 }
 
+// ---------- 自动命名 ----------
+
+function settings() {
+    const all = ctx().extensionSettings;
+    all.chatCacheManager ??= { autoName: true };
+    return all.chatCacheManager;
+}
+
+/** 酒馆默认的名字才改，用户自己起的名字不动 */
+function isDefaultName(name) {
+    return /(^| - )\d{4}-\d{1,2}-\d{1,2} ?@ ?\d{1,2}h ?\d{1,2}m ?\d{1,2}s( ?\d+ms)?$/.test(name);
+}
+
+/**
+ * 群聊备份靠聊天名对应。旧聊天文件丢失后酒馆会用旧名重建空聊天，这时改名会让旧备份失联。
+ * 正常新建的聊天，名字里的时间和开场白的时间是一致的。
+ */
+function isReallyNew(name) {
+    const m = name.match(/(\d{4})-(\d{1,2})-(\d{1,2}) ?@ ?(\d{1,2})h ?(\d{1,2})m ?(\d{1,2})s/);
+    if (!m) return false;
+    const time = new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime();
+    const first = timestampToMoment(ctx().chat[0]?.send_date);
+    return first.isValid() && Math.abs(first.valueOf() - time) < 5 * 60 * 1000;
+}
+
+let pending = null;
+let nameTimer;
+let naming = false;
+
+function currentChatKey() {
+    const target = currentTarget();
+    const chatId = ctx().chatId;
+    return target && chatId ? { ...target, chatId: String(chatId) } : null;
+}
+
+const sameChat = (a, b) => sameTarget(a, b) && a.chatId === b.chatId;
+const busy = () => isChatSaving || is_send_press || is_group_generating || !!document.getElementById('send_textarea')?.value || !!document.querySelector('#curEditTextarea, dialog[open]')
+    || document.body.dataset.generating === 'true';
+
+async function nameNewChat() {
+    if (naming || !pending || !settings().autoName) return;
+    const job = pending;
+    if (!sameChat(job, currentChatKey())) { pending = null; return; }
+    // 正在保存、生成、编辑、打字或有弹窗就先不动，过一会儿再试
+    if (busy()) {
+        job.tries = (job.tries ?? 0) + 1;
+        if (job.tries <= 20) nameTimer = setTimeout(nameNewChat, 3000);
+        return;
+    }
+    naming = true;
+    try {
+        const { names } = await api('chat-names', job.groupId ? { groupId: job.groupId } : { avatar: job.avatar });
+        if (!names.includes(job.chatId)) return;
+        const role = Array.from(job.name.replace(/[/?<>\\:*|"\x00-\x1f]/g, '').trim() || '聊天').slice(0, 40).join('').trim();
+        const numbers = names.filter(name => name.startsWith(`${role} `))
+            .map(name => Number(name.slice(role.length + 1).match(/^(\d+) - \d{4}-/)?.[1] ?? 0));
+        const p = value => String(value).padStart(2, '0');
+        const now = new Date();
+        const time = `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())} ${p(now.getHours())}h${p(now.getMinutes())}m${p(now.getSeconds())}s`;
+        // 查询期间可能已经切走或开始生成
+        if (!sameChat(job, currentChatKey()) || busy()) return;
+        pending = null;
+        const context = ctx();
+        await renameGroupOrCharacterChat({
+            characterId: job.groupId ? undefined : context.characterId,
+            groupId: job.groupId ? context.groupId : undefined,
+            oldFileName: job.chatId,
+            newFileName: `${role} ${Math.max(0, ...numbers) + 1} - ${time}`,
+            loader: false,
+        });
+    } catch (error) {
+        // 自动命名失败不影响聊天，不打扰用户
+        console.warn('[聊天缓存管理] 自动命名没有完成', error);
+    } finally {
+        naming = false;
+    }
+}
+
+function watchChats() {
+    const { eventSource, eventTypes } = ctx();
+    const later = () => {
+        if (!pending) return;
+        pending.tries = 0;
+        clearTimeout(nameTimer);
+        nameTimer = setTimeout(nameNewChat, 2500);
+    };
+    // 用户说出第一句话才算开始聊；只点开看看的角色不改名
+    eventSource.on(eventTypes.MESSAGE_SENT, () => {
+        const key = currentChatKey();
+        const spoken = ctx().chat.filter(message => message.is_user && !message.is_system).length;
+        if (!key || spoken !== 1 || !isDefaultName(key.chatId)) return;
+        if (key.groupId && !isReallyNew(key.chatId)) return;
+        pending = key;
+        later();
+    });
+    eventSource.on(eventTypes.GENERATION_ENDED, later);
+    eventSource.on(eventTypes.GENERATION_STOPPED, later);
+    // 把聊天名写进聊天信息，以后每份备份都带着它；随下一次保存写入，不额外触发保存
+    eventSource.on(eventTypes.CHAT_CHANGED, () => {
+        const { chatId, chatMetadata } = ctx();
+        if (chatId && chatMetadata) chatMetadata.ccm_chat = String(chatId);
+    });
+}
+
 function addButton() {
     const search = document.getElementById('select_chat_search');
     if (!search || document.getElementById('ccm_open')) return;
@@ -501,3 +665,6 @@ function addButton() {
 }
 
 addButton();
+watchChats();
+// 告诉服务端开始照看备份；没装服务端时不打扰，打开面板才提示
+api('ping').catch(() => { });

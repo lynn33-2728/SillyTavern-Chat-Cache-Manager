@@ -1,9 +1,12 @@
 // 聊天缓存管理 - SillyTavern 服务端插件
-// 只读取 backups 目录；不会改写或删除任何酒馆自己的备份或聊天文件。
+// 不改写现有聊天。酒馆的备份只在用户确认后删除；
+// 快被酒馆挤掉的旧备份会移到插件的 kept 文件夹，按“每个聊天留几份”保管。
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import readline from 'node:readline';
+import { pathToFileURL } from 'node:url';
 
 export const info = {
     id: 'chat-cache-manager',
@@ -11,9 +14,13 @@ export const info = {
     description: '查看、锁定、导入 SillyTavern 自动备份的聊天',
 };
 
-const VERSION = '1.1.0';
+const VERSION = '1.3.0';
+// 只有解析规则变了、旧索引不能再用时才加 1，否则更新插件后会白白重读全部备份
 const INDEX_VERSION = 2;
 const PARALLEL = 3;
+const DEFAULT_KEEP = 10;
+const MAX_KEEP = 50;
+const CHECK_INTERVAL = 60 * 1000;
 const BACKUP_RE = /^(?:group_)?chat_(.*)_(\d{8}-\d{6})\.jsonl$/;
 
 /** @type {Map<string, any>} 每个用户一份扫描状态 */
@@ -135,6 +142,8 @@ export function summarize(content) {
     return {
         name,
         chatId: String(chatId),
+        // 前端扩展写进聊天信息里的聊天名，旧备份没有
+        chatName: String(header.chat_metadata?.ccm_chat ?? ''),
         messages: messages.length,
         rounds,
         // 旧版酒馆的群聊文件没有文件头，第一条消息带群聊标记
@@ -157,6 +166,7 @@ function getPaths(request) {
         dirs,
         home,
         locked: path.join(home, 'locked'),
+        kept: path.join(home, 'kept'),
         index: path.join(home, 'index.json'),
         config: path.join(home, 'config.json'),
     };
@@ -165,6 +175,16 @@ function getPaths(request) {
 function backupDir(paths) {
     const custom = readJson(paths.config, {}).backupDir;
     return typeof custom === 'string' && custom && paths.admin ? custom : path.resolve(paths.dirs.backups);
+}
+
+function keepCount(paths) {
+    const value = Number(readJson(paths.config, {}).keep);
+    return Number.isInteger(value) && value >= 1 && value <= MAX_KEEP ? value : DEFAULT_KEEP;
+}
+
+async function saveConfig(paths, changes) {
+    await fsp.mkdir(paths.home, { recursive: true });
+    await writeAtomic(paths.config, JSON.stringify({ ...readJson(paths.config, {}), ...changes }));
 }
 
 /** 只接受单纯的 .jsonl 文件名，杜绝路径穿越 */
@@ -186,10 +206,10 @@ async function listDir(dir) {
     }
 }
 
-/** 优先读锁定副本，没有再读原备份 */
+/** 依次找：锁定副本、酒馆备份、插件保管 */
 async function findBackup(paths, value) {
     const name = safeName(value);
-    for (const dir of [paths.locked, backupDir(paths)]) {
+    for (const dir of [paths.locked, backupDir(paths), paths.kept]) {
         const file = path.join(dir, name);
         const stat = await fsp.lstat(file).catch(() => null);
         if (stat?.isFile()) return { name, file, stat };
@@ -207,19 +227,20 @@ async function scan(paths, state) {
         state.dir = dir;
     }
 
-    const [normal, locked] = await Promise.all([listDir(dir), listDir(paths.locked)]);
+    const [normal, locked, kept] = await Promise.all([listDir(dir), listDir(paths.locked), listDir(paths.kept)]);
     state.dirFound = normal !== null;
     const normalSet = new Set(normal ?? []);
     const lockedSet = new Set(locked ?? []);
-    const names = [...new Set([...normalSet, ...lockedSet])];
+    const keptSet = new Set(kept ?? []);
+    const names = [...new Set([...normalSet, ...lockedSet, ...keptSet])];
 
     const next = {};
     const queue = [];
     for (const name of names) {
-        const file = path.join(lockedSet.has(name) ? paths.locked : dir, name);
+        const file = path.join(lockedSet.has(name) ? paths.locked : normalSet.has(name) ? dir : paths.kept, name);
         const stat = await fsp.stat(file).catch(() => null);
         if (!stat) continue;
-        const flags = { locked: lockedSet.has(name), original: normalSet.has(name) };
+        const flags = { locked: lockedSet.has(name), original: normalSet.has(name) || keptSet.has(name) };
         const mtime = Math.round(stat.mtimeMs / 1000);
         const old = state.cache[name];
         if (old && old.size === stat.size && old.mtime === mtime) {
@@ -260,17 +281,33 @@ async function scan(paths, state) {
     }
 }
 
-function startScan(paths) {
+function getState(paths) {
     let state = states.get(paths.handle);
     if (!state) {
-        state = { cache: {}, dir: null, running: null, total: 0, done: 0, error: '', dirFound: true };
+        state = {
+            cache: {}, dir: null, running: null, total: 0, done: 0, error: '', dirFound: true,
+            tail: Promise.resolve(), ids: new Map(), checked: 0, paths,
+        };
         states.set(paths.handle, state);
     }
+    state.paths = paths;
+    return state;
+}
+
+/** 扫描、移动、删除排队进行，避免互相看到一半的结果 */
+function exclusive(state, task) {
+    const run = state.tail.then(task);
+    state.tail = run.catch(() => { });
+    return run;
+}
+
+function startScan(paths) {
+    const state = getState(paths);
     if (!state.running) {
         state.error = '';
         state.total = 0;
         state.done = 0;
-        state.running = scan(paths, state)
+        state.running = exclusive(state, () => scan(paths, state))
             .catch(error => {
                 console.error('[聊天缓存管理] 扫描失败', error);
                 state.error = error.message;
@@ -278,6 +315,134 @@ function startScan(paths) {
             .finally(() => { state.running = null; });
     }
     return state;
+}
+
+// ---------- 每个聊天保留几份 ----------
+
+/** 酒馆自己的保留上限；读不到就用它的默认值 */
+let limits;
+async function getLimits() {
+    if (limits) return limits;
+    try {
+        const { getConfigValue } = await import(pathToFileURL(path.join(process.cwd(), 'src', 'util.js')));
+        limits = {
+            each: Number(getConfigValue('backups.common.numberOfBackups', 50, 'number')),
+            total: Number(getConfigValue('backups.chat.maxTotalBackups', -1, 'number')),
+        };
+    } catch {
+        limits = { each: 50, total: -1 };
+    }
+    return limits;
+}
+
+/** 酒馆按修改时间删最旧的。提前找出快轮到被删的那些 */
+export function endangered(files, { each, total }) {
+    const result = new Set();
+    const check = (list, limit) => {
+        if (!Number.isFinite(limit) || limit < 0) return;
+        const safe = limit - Math.min(15, Math.ceil(limit / 3));
+        for (const file of list.slice(0, Math.max(0, list.length - safe))) result.add(file.name);
+    };
+    const sorted = [...files].sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const key of new Set(sorted.map(file => file.key))) {
+        // 和酒馆一样按文件名开头匹配：旧版中文名会互相算在一起
+        check(sorted.filter(file => file.name.startsWith(`chat_${key}_`)), each);
+    }
+    check(sorted, total);
+    return result;
+}
+
+async function firstLine(file) {
+    const stream = fs.createReadStream(file, { encoding: 'utf8' });
+    const reader = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    try {
+        for await (const line of reader) return line;
+        return '';
+    } finally {
+        reader.close();
+        stream.destroy();
+    }
+}
+
+/** 只读第一行就能知道是哪个聊天，不必读完几十 MB */
+async function chatIdOf(state, file) {
+    const tag = `${file.name}|${file.size}`;
+    if (state.ids.has(tag)) return state.ids.get(tag);
+    const known = state.cache[file.name];
+    let id = known?.size === file.size ? known.chatId : undefined;
+    if (!id) id = parse(await firstLine(file.path))?.chat_metadata?.integrity;
+    if (!id) id = summarize(await fsp.readFile(file.path, 'utf8')).chatId;
+    state.ids.set(tag, id ?? null);
+    return id ?? null;
+}
+
+async function statAll(dir) {
+    const files = [];
+    for (const name of await listDir(dir) ?? []) {
+        const key = name.match(/^chat_(.*)_\d{8}-\d{6}\.jsonl$/)?.[1];
+        if (key === undefined) continue;
+        const full = path.join(dir, name);
+        const stat = await fsp.stat(full).catch(() => null);
+        if (stat) files.push({ name, key, path: full, size: stat.size, mtimeMs: stat.mtimeMs });
+    }
+    return files;
+}
+
+/** 每个聊天最新的 count 份，加上最大的一份（通常也是最长的） */
+async function worthKeeping(state, files, count) {
+    const chats = new Map();
+    for (const file of files) {
+        const id = await chatIdOf(state, file);
+        if (!id) continue;
+        if (!chats.has(id)) chats.set(id, []);
+        chats.get(id).push(file);
+    }
+    const worth = new Set();
+    for (const list of chats.values()) {
+        list.sort((a, b) => b.mtimeMs - a.mtimeMs);
+        list.slice(0, count).forEach(file => worth.add(file.name));
+        worth.add(list.reduce((a, b) => (b.size > a.size ? b : a)).name);
+    }
+    return worth;
+}
+
+async function protect(paths, state) {
+    // 用户改看别的文件夹时，仍然只保管酒馆真正在用的备份
+    const source = path.resolve(paths.dirs.backups);
+    const normal = await statAll(source);
+    const danger = endangered(normal, await getLimits());
+    const kept = await statAll(paths.kept);
+    if (!danger.size && !kept.length) return;
+
+    const names = new Set(normal.map(file => file.name));
+    const all = [...normal, ...kept.filter(file => !names.has(file.name))];
+    // 只看相关角色，其它角色的备份不用读
+    const keys = new Set([...normal.filter(file => danger.has(file.name)), ...kept].map(file => file.key));
+    const worth = await worthKeeping(state, all.filter(file => keys.has(file.key)), keepCount(paths));
+
+    for (const file of normal) {
+        if (!danger.has(file.name) || !worth.has(file.name)) continue;
+        const summary = summarize(await fsp.readFile(file.path, 'utf8').catch(() => ''));
+        if (summary.broken || isGreeting(summary)) continue;
+        const target = path.join(paths.kept, file.name);
+        if (fs.existsSync(target)) continue;
+        await fsp.mkdir(paths.kept, { recursive: true });
+        // 移动而不是复制，不多占空间；酒馆刚好先删掉就算了
+        await fsp.rename(file.path, target).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    }
+    // 这些本来早该被酒馆删掉，超出份数就不再保管
+    for (const file of kept) {
+        if (!worth.has(file.name)) await fsp.rm(file.path, { force: true });
+    }
+    const alive = new Set(all.map(file => `${file.name}|${file.size}`));
+    for (const tag of state.ids.keys()) if (!alive.has(tag)) state.ids.delete(tag);
+}
+
+function runProtect(paths) {
+    const state = getState(paths);
+    state.checked = Date.now();
+    return exclusive(state, () => protect(paths, state))
+        .catch(error => console.error('[聊天缓存管理] 保管旧备份失败', error));
 }
 
 /** 文件名标识 -> 可能的角色卡 / 群聊 */
@@ -316,18 +481,96 @@ function route(handler) {
     };
 }
 
+/** 只有开场白，用户一句话都没说过 */
+export function isGreeting(item) {
+    return !item.broken && (item.messages === 0 || (item.messages === 1 && item.lastName === item.name));
+}
+
+/** 每个聊天最新的 count 份；如果以前有更长的，那份也算。只有开场白的不算聊天 */
+export function keepers(files, count = 1) {
+    const chats = new Map();
+    for (const [file, item] of Object.entries(files)) {
+        if (item.broken || isGreeting(item)) continue;
+        const id = `${item.key}|${item.chatId}`;
+        if (!chats.has(id)) chats.set(id, []);
+        chats.get(id).push({ file, ...item });
+    }
+    const keep = new Set();
+    for (const group of chats.values()) {
+        group.sort((a, b) => b.mtime - a.mtime || (a.file < b.file ? 1 : -1));
+        const longest = group.reduce((a, b) => (b.messages > a.messages ? b : a));
+        group.slice(0, count).forEach(item => keep.add(item.file));
+        keep.add(longest.file);
+    }
+    return keep;
+}
+
+async function remove(paths, body) {
+    if (!Array.isArray(body.files) || !body.files.length) throw new UserError('没有选中备份');
+    const names = [...new Set(body.files.map(safeName))];
+    // 先重新核对文件夹，保护规则按最新情况算，不相信页面传来的状态
+    await states.get(paths.handle)?.running;
+    const state = startScan(paths);
+    await state.running;
+    if (state.error) throw new UserError(`扫描失败，没有删除：${state.error}`, 500);
+
+    const keep = keepers(state.cache);
+    const dir = state.dir;
+    const result = { deleted: 0, bytes: 0, skipped: 0 };
+    await exclusive(state, async () => { for (const name of names) {
+        const item = state.cache[name];
+        if (!item || item.locked || !item.original || keep.has(name)) {
+            result.skipped++;
+            continue;
+        }
+        try {
+            // 可能在酒馆备份里，也可能在插件保管处
+            const file = path.join(dir, name);
+            await fsp.unlink(fs.existsSync(file) ? file : path.join(paths.kept, name));
+            result.deleted++;
+            result.bytes += item.size;
+        } catch (error) {
+            console.error('[聊天缓存管理] 删除失败', name, error);
+            result.skipped++;
+        }
+    } });
+    return result;
+}
+
+/** 某个角色或群聊现有的聊天名，用来排序号 */
+async function chatNames(paths, body) {
+    if (body.groupId !== undefined) {
+        const id = String(body.groupId);
+        if (!id || id !== path.basename(id) || /[/\\\0:]/.test(id)) throw new UserError('群聊不正确');
+        const chats = readJson(path.join(paths.dirs.groups, `${id}.json`), {}).chats ?? [];
+        const files = new Set(await listDir(paths.dirs.groupChats));
+        return { names: chats.map(String).filter(name => files.has(`${name}.jsonl`)) };
+    }
+    const avatar = String(body.avatar ?? '');
+    if (!avatar.toLowerCase().endsWith('.png') || avatar !== path.basename(avatar) || /[/\\\0:]/.test(avatar)) {
+        throw new UserError('角色卡不正确');
+    }
+    const files = await listDir(path.join(paths.dirs.chats, avatar.replace('.png', '')));
+    return { names: (files ?? []).map(name => name.slice(0, -'.jsonl'.length)) };
+}
+
 async function list(paths, body) {
     // poll 只查询进度，不重新开始扫描
+    if (!body.poll) runProtect(paths);
     const state = body.poll && states.has(paths.handle) ? states.get(paths.handle) : startScan(paths);
     // 没有新文件时通常瞬间完成，不必让页面再问一次
     if (state.running) await Promise.race([state.running, new Promise(r => setTimeout(r, 700))]);
     if (state.running) return { scanning: true, done: state.done, total: state.total };
     if (state.error) throw new UserError(`扫描失败：${state.error}`, 500);
+    const keep = keepers(state.cache);
+    const count = keepCount(paths);
+    const recent = keepers(state.cache, count);
     return {
         scanning: false,
+        keepCount: count,
         dir: state.dir,
         dirFound: state.dirFound,
-        items: Object.entries(state.cache).map(([file, item]) => ({ file, ...item })),
+        items: Object.entries(state.cache).map(([file, item]) => ({ file, ...item, keep: keep.has(file), recent: recent.has(file), greeting: isGreeting(item) })),
         owners: await ownerMap(paths),
     };
 }
@@ -377,7 +620,7 @@ async function unlock(paths, body) {
     const sourceStat = await fsp.stat(source).catch(() => null);
     if (!sourceStat) return { ok: true };
     const original = path.join(backupDir(paths), name);
-    const originalStat = await fsp.stat(original).catch(() => null);
+    const originalStat = await fsp.stat(original).catch(() => fsp.stat(path.join(paths.kept, name)).catch(() => null));
     if (originalStat && originalStat.size === sourceStat.size) {
         // 原备份还在，去掉副本即可
         await fsp.rm(source);
@@ -471,22 +714,43 @@ async function setDir(paths, body) {
         const stat = path.isAbsolute(value) ? await fsp.stat(value).catch(() => null) : null;
         if (!stat?.isDirectory()) throw new UserError('找不到这个文件夹，请填写完整路径');
     }
-    await fsp.mkdir(paths.home, { recursive: true });
-    await writeAtomic(paths.config, JSON.stringify({ backupDir: value ? path.resolve(value) : '' }));
+    await saveConfig(paths, { backupDir: value ? path.resolve(value) : '' });
     return { ok: true, dir: backupDir(paths) };
 }
 
+async function setKeep(paths, body) {
+    const keep = Number(body.keep);
+    if (!Number.isInteger(keep) || keep < 1 || keep > MAX_KEEP) throw new UserError(`请填 1 到 ${MAX_KEEP} 的整数`);
+    await saveConfig(paths, { keep });
+    return { ok: true, keep };
+}
+
+/** 页面一打开就会调用，服务端由此知道要照看哪个用户 */
+async function ping(paths) {
+    if (Date.now() - getState(paths).checked > CHECK_INTERVAL / 2) runProtect(paths);
+    return { ok: true, version: VERSION };
+}
+
+let timer;
+
 export async function init(router) {
-    router.post('/ping', route(async () => ({ ok: true, version: VERSION })));
+    timer = setInterval(() => { for (const state of states.values()) runProtect(state.paths); }, CHECK_INTERVAL);
+    timer.unref();
+    router.post('/ping', route(ping));
+    router.post('/set-keep', route(setKeep));
     router.post('/list', route(list));
     router.post('/preview', route(preview));
     router.post('/lock', route(lock));
     router.post('/unlock', route(unlock));
     router.post('/import', route(importChat));
+    router.post('/delete', route(remove));
+    router.post('/chat-names', route(chatNames));
     router.post('/set-dir', route(setDir));
     console.log(`[聊天缓存管理] 服务端插件 ${VERSION} 已加载`);
 }
 
-export async function exit() { }
+export async function exit() {
+    clearInterval(timer);
+}
 
 export default { info, init, exit };

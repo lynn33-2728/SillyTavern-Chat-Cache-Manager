@@ -33,9 +33,30 @@
     gap: 8px;
 }
 
-.ccm-head b {
+.ccm-heading {
+    display: flex;
     flex: 1;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0 8px;
+    min-width: 0;
+}
+
+.ccm-head b {
     font-size: 1.15em;
+}
+
+.ccm-version {
+    font-size: .75em;
+    opacity: .75;
+}
+
+.ccm-notice {
+    margin-top: 6px;
+    padding: 8px 10px;
+    border: 1px solid var(--SmartThemeQuoteColor);
+    border-radius: 8px;
+    line-height: 1.5;
 }
 
 #ccm_root .ccm-icon {

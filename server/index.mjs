@@ -14,7 +14,7 @@ export const info = {
     description: '查看、锁定、导入 SillyTavern 自动备份的聊天',
 };
 
-const VERSION = '1.3.0';
+const VERSION = '1.3.1';
 // 只有解析规则变了、旧索引不能再用时才加 1，否则更新插件后会白白重读全部备份
 const INDEX_VERSION = 2;
 const PARALLEL = 3;

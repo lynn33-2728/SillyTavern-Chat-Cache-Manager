@@ -4,6 +4,7 @@ import { is_group_generating } from '/scripts/group-chats.js';
 import { timestampToMoment } from '/scripts/utils.js';
 
 const API = '/api/plugins/chat-cache-manager';
+const VERSION = '1.3.1';
 const PAGE = 60;
 const ctx = () => SillyTavern.getContext();
 
@@ -46,7 +47,7 @@ async function api(action, body = {}) {
 
 function fail(error) {
     console.error('[聊天缓存管理]', error);
-    toastr.error(error.message === 'NO_PLUGIN' ? '服务端插件没有运行' : error.message, '聊天缓存管理');
+    toastr.error(error.message === 'NO_PLUGIN' ? '服务端还是旧版或没有运行，请更新服务端并重启酒馆' : error.message, '聊天缓存管理');
 }
 
 function formatSize(bytes) {
@@ -125,6 +126,33 @@ function belongsToCurrent(item, target) {
 
 // ---------- 读取 ----------
 
+/** 标题旁显示版本；前端和服务端要分别更新，不一致时说清楚是哪边旧 */
+async function showVersion() {
+    const label = root.querySelector('.ccm-version');
+    const notice = root.querySelector('.ccm-notice');
+    const keep = root.querySelector('.ccm-keep input');
+    label.textContent = `v${VERSION}`;
+    let server;
+    try {
+        server = (await api('ping')).version;
+    } catch {
+        // 没装或连不上时，列表区域会显示具体原因
+        notice.hidden = true;
+        keep.disabled = true;
+        return;
+    }
+    const same = server === VERSION;
+    const serverOld = server.localeCompare(VERSION, undefined, { numeric: true }) < 0;
+    keep.disabled = serverOld;
+    notice.hidden = same;
+    if (!same) {
+        label.textContent = `前端 v${VERSION} · 服务端 v${server}`;
+        notice.textContent = serverOld
+            ? `服务端还是旧版 v${server}，部分功能用不了。请在 Termux 或命令行更新服务端，再重启酒馆。`
+            : `前端还是旧版 v${VERSION}。请在【管理扩展】里更新，再刷新网页。`;
+    }
+}
+
 async function load() {
     const ticket = ++state.loading;
     const stale = () => ticket !== state.loading || !state.open;
@@ -141,7 +169,7 @@ async function load() {
         if (stale()) return;
         state.owners = data.owners;
         state.dir = data.dir;
-        root.querySelector('.ccm-keep input').value = data.keepCount;
+        root.querySelector('.ccm-keep input').value = data.keepCount ?? 10;
         state.dirFound = data.dirFound;
         state.items = data.items
             .map(item => ({ ...item, groupChat: looksLikeGroup(item) }))
@@ -494,14 +522,15 @@ function build() {
     root = el('div', { id: 'ccm_root', role: 'dialog', 'aria-label': '管理缓存聊天', hidden: true },
         el('div', { class: 'ccm-panel' },
             el('div', { class: 'ccm-head' },
-                el('b', {}, '管理缓存聊天'),
+                el('div', { class: 'ccm-heading' }, el('b', {}, '管理缓存聊天'), el('small', { class: 'ccm-version' })),
                 el('label', { class: 'ccm-keep', title: '酒馆清理旧备份时，每个聊天至少留住最新的这么多份' },
                     '每个聊天留',
                     el('input', { type: 'number', class: 'text_pole', min: '1', max: '50', step: '1', value: '10', inputMode: 'numeric', 'aria-label': '每个聊天留几份', onchange: saveKeep }),
                     '份'),
                 iconButton('fa-folder-open', '备份文件夹位置', editDir),
-                iconButton('fa-rotate', '刷新', load),
+                iconButton('fa-rotate', '刷新', () => { showVersion(); load(); }),
                 iconButton('fa-xmark', '关闭', close)),
+            el('div', { class: 'ccm-notice', role: 'status', hidden: true }),
             el('div', { class: 'ccm-tools' },
                 el('div', { class: 'ccm-scope' }, scope('current', '当前角色'), scope('all', '全部角色')),
                 el('input', {
@@ -545,6 +574,7 @@ function open() {
     root.hidden = false;
     render();
     root.querySelector('.ccm-list').replaceChildren(el('div', { class: 'ccm-empty' }, '正在读取备份'));
+    showVersion();
     load();
 }
 

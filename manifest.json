@@ -1,0 +1,12 @@
+{
+    "display_name": "聊天缓存管理",
+    "loading_order": 100,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "",
+    "version": "1.0.0",
+    "homePage": "",
+    "auto_update": false
+}

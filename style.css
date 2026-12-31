@@ -1,0 +1,256 @@
+#ccm_root {
+    position: fixed;
+    inset: 0;
+    z-index: 4200;
+    display: flex;
+    justify-content: center;
+    background: rgba(0, 0, 0, .55);
+    color: var(--SmartThemeBodyColor);
+}
+
+#ccm_root [hidden],
+#ccm_root[hidden] {
+    display: none !important;
+}
+
+.ccm-panel {
+    display: flex;
+    flex-direction: column;
+    box-sizing: border-box;
+    width: min(860px, 100%);
+    height: 100vh;
+    height: 100dvh;
+    padding: 12px 12px max(12px, env(safe-area-inset-bottom));
+    background: linear-gradient(var(--SmartThemeBlurTintColor), var(--SmartThemeBlurTintColor)), var(--ccm-base);
+}
+
+.ccm-head,
+.ccm-tools,
+.ccm-footer,
+.ccm-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.ccm-head b {
+    flex: 1;
+    font-size: 1.15em;
+}
+
+#ccm_root .ccm-icon {
+    width: 40px;
+    height: 40px;
+    flex: none;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    font-size: 1em;
+    cursor: pointer;
+}
+
+#ccm_root .ccm-icon:hover {
+    background: color-mix(in srgb, currentColor 14%, transparent);
+}
+
+.ccm-tools {
+    flex-wrap: wrap;
+    padding: 6px 0 10px;
+}
+
+.ccm-tools input[type="search"] {
+    flex: 1 1 200px;
+    margin: 0;
+}
+
+.ccm-scope {
+    display: flex;
+    max-width: 100%;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 8px;
+    overflow: hidden;
+}
+
+.ccm-scope button {
+    min-height: 38px;
+    max-width: 220px;
+    padding: 0 12px;
+    overflow: hidden;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.ccm-scope .ccm-on {
+    background: color-mix(in srgb, currentColor 22%, transparent);
+    font-weight: 600;
+}
+
+.ccm-short {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.ccm-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
+.ccm-chat {
+    border-top: 1px solid var(--SmartThemeBorderColor);
+}
+
+.ccm-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 0;
+}
+
+.ccm-row > input {
+    flex: none;
+    margin: 12px 0 0 4px;
+}
+
+.ccm-child {
+    padding-left: 24px;
+}
+
+.ccm-avatar {
+    width: 42px;
+    height: 56px;
+    flex: none;
+    border-radius: 6px;
+    object-fit: cover;
+}
+
+div.ccm-avatar {
+    display: grid;
+    place-items: center;
+    background: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+.ccm-main {
+    flex: 1;
+    min-width: 0;
+    text-align: left;
+    cursor: pointer;
+}
+
+.ccm-title {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 8px;
+    overflow-wrap: anywhere;
+}
+
+.ccm-count,
+.ccm-meta {
+    font-variant-numeric: tabular-nums;
+}
+
+.ccm-meta {
+    font-size: .85em;
+    opacity: .75;
+}
+
+.ccm-last {
+    margin-top: 3px;
+    overflow-wrap: anywhere;
+    line-height: 1.45;
+}
+
+.ccm-tag {
+    padding: 0 6px;
+    border: 1px solid currentColor;
+    border-radius: 5px;
+    font-size: .8em;
+}
+
+.ccm-bad,
+.ccm-more.ccm-warn {
+    color: var(--SmartThemeQuoteColor);
+}
+
+.ccm-actions {
+    flex: none;
+    gap: 0;
+}
+
+.ccm-more {
+    display: block;
+    width: 100%;
+    min-height: 38px;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: .9em;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    cursor: pointer;
+}
+
+.ccm-empty {
+    padding: 40px 16px;
+    text-align: center;
+    line-height: 1.7;
+}
+
+.ccm-footer {
+    padding-top: 10px;
+    border-top: 1px solid var(--SmartThemeBorderColor);
+}
+
+.ccm-footer span {
+    flex: 1;
+}
+
+.ccm-footer .menu_button {
+    margin: 0;
+    white-space: nowrap;
+}
+
+.ccm-dialog p {
+    margin: 6px 0;
+    overflow-wrap: anywhere;
+}
+
+.ccm-preview {
+    padding-bottom: 24px;
+    text-align: left;
+}
+
+.ccm-message {
+    padding: 10px 0;
+    border-top: 1px solid var(--SmartThemeBorderColor);
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+
+.ccm-user {
+    padding-left: 24px;
+}
+
+@media (max-width: 600px) {
+    .ccm-actions {
+        flex-direction: column;
+    }
+
+    .ccm-scope {
+        flex: 1 1 100%;
+    }
+
+    .ccm-scope button {
+        flex: 1;
+    }
+}

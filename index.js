@@ -76,10 +76,15 @@ function currentTarget() {
     const context = ctx();
     if (context.groupId) {
         const group = context.groups.find(g => String(g.id) === String(context.groupId));
-        return { group: group?.name ?? '群聊', name: group?.name ?? '群聊' };
+        return { groupId: String(context.groupId), name: group?.name ?? '群聊' };
     }
     const character = context.characters[context.characterId];
     return character ? { avatar: character.avatar, name: character.name } : null;
+}
+
+/** 群聊备份用日期作标识；对不上任何角色卡时，按群聊处理 */
+function looksLikeGroup(item) {
+    return item.groupChat || (!state.owners[item.key]?.length && /^(branch__\d+___)?\d{4}_\d{1,2}_\d{1,2}_/.test(item.key));
 }
 
 /** 找出备份属于哪张角色卡；同名卡片可能不止一张 */
@@ -87,7 +92,7 @@ function resolveOwner(item) {
     const characters = ctx().characters;
     const candidates = state.owners[item.key] ?? [];
     const groups = candidates.filter(c => c.group);
-    if (groups.length) return { avatars: [], group: groups[0].group, label: `群聊：${groups[0].group}` };
+    if (groups.length) return { avatars: [], groupId: groups[0].groupId, label: `群聊：${groups[0].group}` };
 
     const cards = candidates.map(c => ({ ...c, card: characters.find(x => x.avatar === c.avatar) })).filter(c => c.card);
     // 旧版中文名全变下划线，必须再核对聊天里的角色名
@@ -96,14 +101,24 @@ function resolveOwner(item) {
     if (!found.length && item.name) found = characters.filter(c => c.name === item.name);
     return {
         avatars: found.map(c => c.avatar),
-        group: null,
-        label: found[0]?.name || item.name || '认不出角色',
+        groupId: null,
+        label: `${found[0]?.name || item.name || '认不出角色'}${item.groupChat ? '（群聊，原聊天已不在）' : ''}`,
     };
+}
+
+/** 聊天已从群聊里丢失的备份，只能按群成员推测，所以只用于显示 */
+function mayBelongToCurrent(item, target) {
+    if (belongsToCurrent(item, target)) return true;
+    if (!target || item.owner.groupId || !item.groupChat) return false;
+    if (target.avatar) return item.owner.avatars.includes(target.avatar);
+    const { characters, groups } = ctx();
+    const members = groups.find(g => String(g.id) === target.groupId)?.members ?? [];
+    return characters.some(c => c.name === item.name && members.includes(c.avatar));
 }
 
 function belongsToCurrent(item, target) {
     if (!target) return false;
-    return target.group ? item.owner.group === target.group : item.owner.avatars.includes(target.avatar);
+    return target.groupId ? item.owner.groupId === target.groupId : !item.groupChat && item.owner.avatars.includes(target.avatar);
 }
 
 // ---------- 读取 ----------
@@ -126,6 +141,7 @@ async function load() {
         state.dir = data.dir;
         state.dirFound = data.dirFound;
         state.items = data.items
+            .map(item => ({ ...item, groupChat: looksLikeGroup(item) }))
             .map(item => ({ ...item, owner: resolveOwner(item) }))
             .sort((a, b) => b.mtime - a.mtime || b.file.localeCompare(a.file));
         const files = new Set(state.items.map(item => item.file));
@@ -152,7 +168,7 @@ function visibleItems() {
     const words = state.search.toLowerCase().split(/\s+/).filter(Boolean);
     let hidden = 0;
     const items = state.items.filter(item => {
-        if (state.scope === 'current' && !belongsToCurrent(item, target)) return false;
+        if (state.scope === 'current' && !mayBelongToCurrent(item, target)) return false;
         const text = `${item.owner.label} ${item.name} ${item.lastText} ${item.file} ${formatTime(item)}`.toLowerCase();
         if (!words.every(word => text.includes(word))) return false;
         if (state.hideShort && item.messages <= 1 && !item.locked && !item.broken) {
@@ -177,7 +193,7 @@ function row(item, extra = {}) {
         checkbox,
         !extra.child && (avatar
             ? el('img', { class: 'ccm-avatar', loading: 'lazy', alt: '', src: `/thumbnail?type=avatar&file=${encodeURIComponent(avatar)}` })
-            : el('div', { class: `ccm-avatar fa-solid ${item.owner.group ? 'fa-users' : 'fa-question'}` })),
+            : el('div', { class: `ccm-avatar fa-solid ${item.owner.groupId || item.groupChat ? 'fa-users' : 'fa-question'}` })),
         el('div', { class: 'ccm-main', onclick: () => showPreview(item) },
             el('div', { class: 'ccm-title' },
                 !extra.child && el('b', {}, item.owner.label),
@@ -188,8 +204,8 @@ function row(item, extra = {}) {
             el('div', { class: 'ccm-meta' }, `${formatTime(item)} · ${formatSize(item.size)}`),
             el('div', { class: 'ccm-last' }, item.lastText ? `${item.lastName}：${item.lastText}` : '没有可显示的消息')),
         el('div', { class: 'ccm-actions' },
-            iconButton(item.locked ? 'fa-lock' : 'fa-lock-open', item.locked ? '解除锁定' : '锁定，防止被酒馆清理', () => toggleLock([item], !item.locked)),
-            iconButton('fa-file-import', '导入到角色', () => importItems([item]))));
+            iconButton(item.locked ? 'fa-lock' : 'fa-lock-open', item.locked ? '解除锁定' : '锁定：另存一份，酒馆清理旧备份时不会删掉', () => toggleLock([item], !item.locked)),
+            iconButton('fa-file-import', '导入，恢复成一份新聊天', () => importItems([item]))));
 }
 
 function render() {
@@ -276,62 +292,77 @@ async function toggleLock(items, lock) {
             fail(error);
         }
     }
-    if (done) toastr.success(lock ? `已锁定 ${done} 份` : `已解除锁定 ${done} 份`);
+    if (done) toastr.success(lock ? `已锁定 ${done} 份。酒馆清理旧备份时不会删掉它，跟能不能导入无关。` : `已解除锁定 ${done} 份`);
     state.selected.clear();
     await load();
 }
 
-/** 决定每份备份导入到哪张卡，返回 [{ item, avatar, name }] 或 null */
-async function planImport(items) {
-    const target = currentTarget();
-    const current = target?.avatar ? target : null;
-    const characters = ctx().characters;
-    const own = item => {
-        const card = characters.find(c => c.avatar === item.owner.avatars[0]);
-        return card ? { avatar: card.avatar, name: card.name } : null;
-    };
-    const toCurrent = () => items.map(item => ({ item, ...current }));
-    const toOwn = () => items.map(item => ({ item, ...own(item) }));
+/** 群聊备份只进群聊，单人备份只进角色卡；原群聊已删除的两边都可以 */
+function fits(item, target) {
+    return target.groupId ? !!(item.owner.groupId || item.groupChat) : !item.owner.groupId;
+}
 
+/** 备份原本所属的角色或群聊，找不到返回 null */
+function ownTarget(item) {
+    const { characters, groups } = ctx();
+    if (item.owner.groupId) {
+        const group = groups.find(g => String(g.id) === item.owner.groupId);
+        return group ? { groupId: String(group.id), name: group.name } : null;
+    }
+    if (item.groupChat) return null;
+    const card = characters.find(c => c.avatar === item.owner.avatars[0]);
+    return card ? { avatar: card.avatar, name: card.name } : null;
+}
+
+/** 决定每份备份导入到哪里，返回 [{ item, target }] 或 null */
+async function planImport(items) {
+    const opened = currentTarget();
+    const current = opened && items.every(item => fits(item, opened)) ? opened : null;
+    const toCurrent = () => items.map(item => ({ item, target: current }));
     const count = items.length > 1 ? `选中的 ${items.length} 份` : '这份';
-    const foreign = current ? items.filter(item => !belongsToCurrent(item, current)) : items;
-    const allOwned = items.every(own);
     const notice = '会新建一份聊天，不会覆盖现有聊天。';
 
-    if (current && !foreign.length) {
+    if (current && items.every(item => belongsToCurrent(item, current))) {
         return await choose([`把${count}备份导入“${current.name}”？`, notice], [{ label: '导入', value: true }]) ? toCurrent() : null;
     }
 
     const lines = [];
     const buttons = [];
-    if (allOwned) {
-        const names = [...new Set(items.map(item => own(item).name))];
-        lines.push(`${count}备份属于“${names.slice(0, 3).join('、')}”${names.length > 3 ? '等角色' : ''}${current ? `，不是当前的“${current.name}”` : ''}。`);
-        buttons.push({ label: '导入到所属角色', value: 'own' });
+    if (items.every(ownTarget)) {
+        const names = [...new Set(items.map(item => ownTarget(item).name))];
+        lines.push(`${count}备份属于“${names.slice(0, 3).join('、')}”${names.length > 3 ? '等' : ''}${opened ? `，现在打开的是“${opened.name}”` : ''}。`);
+        buttons.push({ label: '导入到原来的位置', value: 'own' });
     } else if (current) {
-        lines.push(`${count}备份里有认不出归属的，请先确认是不是“${current.name}”的聊天。`);
+        lines.push(`${count}备份里有不能确定归属的，请先预览确认是不是“${current.name}”的聊天。`);
     }
     if (current) buttons.push({ label: `导入到“${current.name}”`, value: 'current' });
     if (!buttons.length) {
-        toastr.warning('请先打开一个角色，再导入这份备份');
+        toastr.warning('请先打开要导入的角色或群聊。群聊备份只能导入群聊，单人备份只能导入角色。');
         return null;
     }
     const answer = await choose([...lines, notice], buttons);
-    return answer === 'own' ? toOwn() : answer === 'current' ? toCurrent() : null;
+    if (answer === 'own') return items.map(item => ({ item, target: ownTarget(item) }));
+    return answer === 'current' ? toCurrent() : null;
+}
+
+function sameTarget(a, b) {
+    return !!a && !!b && a.avatar === b.avatar && a.groupId === b.groupId;
 }
 
 async function importItems(items) {
-    if (items.some(item => item.owner.group)) {
-        toastr.warning('这一版还不能导入群聊备份，可以先锁定保存');
-        return;
-    }
     const plan = await planImport(items);
     if (!plan) return;
 
     const done = [];
-    for (const { item, avatar, name } of plan) {
+    for (const { item, target } of plan) {
         try {
-            done.push({ avatar, name, ...await api('import', { file: item.file, avatar, name }) });
+            const { chat } = await api('import', { file: item.file, ...target });
+            if (target.groupId) {
+                // 页面里的群聊资料也要加上，不然下次保存会把新聊天从列表里挤掉
+                const group = ctx().groups.find(g => String(g.id) === target.groupId);
+                if (group && !group.chats.includes(chat)) group.chats.push(chat);
+            }
+            done.push({ target, chat });
         } catch (error) {
             fail(error);
         }
@@ -340,21 +371,21 @@ async function importItems(items) {
     state.selected.clear();
     render();
 
-    const target = currentTarget();
     const single = done.length === 1 ? done[0] : null;
-    if (single && target?.avatar === single.avatar) {
+    if (single && sameTarget(currentTarget(), single.target)) {
         const open = await choose(['导入好了，现在打开这份聊天吗？', single.chat], [{ label: '打开', value: true }]);
         // 等待确认时可能已经换了角色，再核对一次
-        if (open && currentTarget()?.avatar === single.avatar) {
+        if (open && sameTarget(currentTarget(), single.target)) {
             close();
             document.getElementById('select_chat_cross')?.click();
-            await ctx().openCharacterChat(single.chat);
+            if (single.target.groupId) await ctx().openGroupChat(ctx().groupId, single.chat);
+            else await ctx().openCharacterChat(single.chat);
             return;
         }
     } else {
-        toastr.success(`已导入 ${done.length} 份到：${[...new Set(done.map(d => d.name))].join('、')}`);
+        toastr.success(`已导入 ${done.length} 份到：${[...new Set(done.map(d => d.target.name))].join('、')}`);
     }
-    if (target?.avatar) await displayPastChats();
+    if (currentTarget()) await displayPastChats();
 }
 
 async function showPreview(item) {

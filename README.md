@@ -6,15 +6,15 @@
 
 ## 第一步：装前端
 
-酒馆里打开【扩展】→【安装扩展】，粘贴本仓库地址，安装。
+酒馆里打开【扩展】→【安装扩展】，粘贴 `https://github.com/lynn33-2728/SillyTavern-Chat-Cache-Manager`，安装。
 
 ## 第二步：装服务端
 
-以 Termux 为例，先停掉酒馆，再逐行运行（把地址换成本仓库的地址）：
+以 Termux 为例，先停掉酒馆，再逐行运行：
 
 ```bash
 cd ~/SillyTavern
-git clone 仓库地址 plugins/chat-cache-manager
+git clone https://github.com/lynn33-2728/SillyTavern-Chat-Cache-Manager plugins/chat-cache-manager
 sed -i 's/^enableServerPlugins:.*/enableServerPlugins: true/' config.yaml
 grep '^enableServerPlugins:' config.yaml
 ```
@@ -27,8 +27,8 @@ grep '^enableServerPlugins:' config.yaml
 
 - 默认只显示当前角色的备份，可以切到“全部角色”。
 - 点文字：预览最后 10 条，可以继续往前翻。
-- 点锁：另存一份，酒馆清理旧备份时碰不到它。
-- 点导入：新建一份聊天，不会覆盖现有聊天。
+- 点锁：另存一份，酒馆清理旧备份时不会删掉它。锁不锁都能导入。
+- 点导入：新建一份聊天，不会覆盖现有聊天。群聊备份导入群聊，单人备份导入角色。
 - “其中有一份更长”：最新备份比以前的短，聊天可能被覆盖或删过。
 
 锁定的备份在 `data/default-user/chat-cache-manager/locked`，卸载时别删，除非确定不要。
@@ -39,4 +39,4 @@ grep '^enableServerPlugins:' config.yaml
 
 ## 还没有的功能
 
-自动命名、保留份数设置、自动锁定、批量清理、导入群聊备份。
+自动命名、保留份数设置、自动锁定、批量清理。

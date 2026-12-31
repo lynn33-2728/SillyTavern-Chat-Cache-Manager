@@ -11,8 +11,8 @@ export const info = {
     description: '查看、锁定、导入 SillyTavern 自动备份的聊天',
 };
 
-const VERSION = '1.0.0';
-const INDEX_VERSION = 1;
+const VERSION = '1.1.0';
+const INDEX_VERSION = 2;
 const PARALLEL = 3;
 const BACKUP_RE = /^(?:group_)?chat_(.*)_(\d{8}-\d{6})\.jsonl$/;
 
@@ -137,6 +137,8 @@ export function summarize(content) {
         chatId: String(chatId),
         messages: messages.length,
         rounds,
+        // 旧版酒馆的群聊文件没有文件头，第一条消息带群聊标记
+        groupChat: !hasHeader || !!messages[0]?.includes('"is_group":true'),
         broken: messages.length > 0 && !last,
         lastName: last ? String(last.name ?? '') : '',
         lastText: last ? tail(cleanText(last.mes), 160) : '',
@@ -295,7 +297,7 @@ async function ownerMap(paths) {
         if (!group) continue;
         // 群聊备份按聊天 ID 命名，不是按群 ID
         for (const id of new Set([group.id, ...(group.chats ?? [])])) {
-            if (id) add(String(id), { group: String(group.name ?? '群聊') });
+            if (id) add(String(id), { groupId: String(group.id), group: String(group.name ?? '群聊') });
         }
     }
     return map;
@@ -390,10 +392,32 @@ async function unlock(paths, body) {
     return { ok: true };
 }
 
+/** 用不重复的文件名写入，绝不覆盖现有聊天；返回聊天名 */
+async function writeNewChat(folder, base, data) {
+    await fsp.mkdir(folder, { recursive: true });
+    for (let i = 1; i < 100; i++) {
+        const chat = i === 1 ? base : `${base} (${i})`;
+        try {
+            await fsp.writeFile(path.join(folder, `${chat}.jsonl`), data, { encoding: 'utf8', flag: 'wx' });
+            return chat;
+        } catch (error) {
+            if (error.code !== 'EEXIST') throw error;
+        }
+    }
+    throw new UserError('同名聊天太多，没有导入', 500);
+}
+
 async function importChat(paths, body) {
     const { file } = await findBackup(paths, body.file);
+    const toGroup = body.groupId !== undefined;
+    const groupId = String(body.groupId ?? '');
+    const groupFile = path.join(paths.dirs.groups, `${groupId}.json`);
     const avatar = String(body.avatar ?? '');
-    if (!avatar.toLowerCase().endsWith('.png') || avatar !== path.basename(avatar) || /[/\\\0:]/.test(avatar)
+    if (toGroup) {
+        if (!groupId || groupId !== path.basename(groupId) || /[/\\\0:]/.test(groupId) || !fs.existsSync(groupFile)) {
+            throw new UserError('找不到要导入的群聊');
+        }
+    } else if (!avatar.toLowerCase().endsWith('.png') || avatar !== path.basename(avatar) || /[/\\\0:]/.test(avatar)
         || !fs.existsSync(path.join(paths.dirs.characters, avatar))) {
         throw new UserError('找不到要导入的角色卡');
     }
@@ -409,24 +433,34 @@ async function importChat(paths, body) {
     // 换新的校验码，让它成为独立的聊天
     header.chat_metadata = { ...(header.chat_metadata ?? {}), integrity: crypto.randomUUID() };
 
-    const folder = path.join(paths.dirs.chats, avatar.replace('.png', ''));
-    await fsp.mkdir(folder, { recursive: true });
     const role = Array.from(cleanFileName(body.name) || '聊天').slice(0, 40).join('');
     const base = `${role} - 恢复${summarize(content).rounds}回合 ${stamp()}`;
-    const data = [JSON.stringify(header), ...messages].join('\n');
-    for (let i = 1; i < 100; i++) {
-        const chat = i === 1 ? base : `${base} (${i})`;
+
+    if (toGroup) {
+        const group = readJson(groupFile, null);
+        if (!group) throw new UserError('群聊文件读取失败，没有导入', 500);
+        // 旧版酒馆的群聊不能有文件头，否则会多出一条空消息；原来有才保留
+        const groupData = ('mes' in first ? messages : [JSON.stringify(header), ...messages]).join('\n');
+        const chat = await writeNewChat(paths.dirs.groupChats, base, groupData);
         try {
-            // wx：同名文件存在就换名字，绝不覆盖
-            await fsp.writeFile(path.join(folder, `${chat}.jsonl`), data, { encoding: 'utf8', flag: 'wx' });
-            return { ok: true, chat };
+            group.chats = [...(Array.isArray(group.chats) ? group.chats : []), chat];
+            await writeAtomic(groupFile, JSON.stringify(group, null, 4));
         } catch (error) {
-            if (error.code !== 'EEXIST') {
-                throw error;
-            }
+            await fsp.rm(path.join(paths.dirs.groupChats, `${chat}.jsonl`), { force: true });
+            throw error;
         }
+        return { ok: true, chat };
     }
-    throw new UserError('同名聊天太多，没有导入', 500);
+
+    // 单人聊天里带群聊标记的话，酒馆会拒绝保存，所以要去掉
+    const single = messages.map(line => {
+        if (!line.includes('"is_group"')) return line;
+        const message = parse(line);
+        delete message.is_group;
+        return JSON.stringify(message);
+    });
+    const folder = path.join(paths.dirs.chats, avatar.replace('.png', ''));
+    return { ok: true, chat: await writeNewChat(folder, base, [JSON.stringify(header), ...single].join('\n')) };
 }
 
 async function setDir(paths, body) {
